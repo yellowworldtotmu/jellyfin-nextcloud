@@ -46,21 +46,36 @@ jf_token() {
     sed -n 's/.*"AccessToken":"\([^"]*\)".*/\1/p'
 }
 
-# Runs the startup wizard on a fresh server. Cheap when the server is ready.
+# Runs the startup wizard on a fresh server. The wizard is completed only when
+# the admin account can sign in, so a half-made server does not lock us out.
 wait_for_jellyfin() {
-  local info
+  local info code i
   while true; do
     info=$(curl -sS -m 10 "$JF_URL/System/Info/Public" 2>/dev/null) || { sleep 5; continue; }
     case "$info" in
       *'"StartupWizardCompleted":true'*) return 0 ;;
       *'"StartupWizardCompleted":false'*)
         log "jellyfin: fresh server, running the startup wizard"
-        curl -sS -m 15 -X POST "$JF_URL/Startup/Configuration" -H 'Content-Type: application/json' \
-          -d '{"UICulture":"en-US","MetadataCountryCode":"US","PreferredMetadataLanguage":"en"}' -o /dev/null
-        curl -sS -m 15 "$JF_URL/Startup/User" -o /dev/null            # creates the first user object
-        curl -sS -m 15 -X POST "$JF_URL/Startup/User" -H 'Content-Type: application/json' \
-          -d "{\"Name\":\"$JF_ADMIN_USER\",\"Password\":\"$JF_ADMIN_PASS\"}" -o /dev/null
-        curl -sS -m 15 -X POST "$JF_URL/Startup/Complete" -o /dev/null
+        code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Startup/Configuration" \
+          -H 'Content-Type: application/json' \
+          -d '{"UICulture":"en-US","MetadataCountryCode":"US","PreferredMetadataLanguage":"en"}')
+        log "jellyfin: startup configuration -> $code"
+        curl -sS -m 15 "$JF_URL/Startup/User" -o /dev/null   # creates the first user object
+        i=0
+        while [ $i -lt 8 ]; do
+          code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Startup/User" \
+            -H 'Content-Type: application/json' \
+            -d "{\"Name\":\"$JF_ADMIN_USER\",\"Password\":\"$JF_ADMIN_PASS\"}")
+          log "jellyfin: create admin -> $code"
+          [ -n "$(jf_token)" ] && break
+          i=$((i + 1))
+          sleep 5
+        done
+        if [ -n "$(jf_token)" ]; then
+          curl -sS -m 15 -X POST "$JF_URL/Startup/Complete" -o /dev/null && log "jellyfin: wizard complete"
+        else
+          log "jellyfin: admin sign-in failed, wizard left open"
+        fi
         return 0
         ;;
     esac
