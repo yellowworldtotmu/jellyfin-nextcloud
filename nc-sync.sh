@@ -116,29 +116,42 @@ prepare_library() {
 }
 
 # Recreates the extra admins after a restart. JF_USERS is a comma-separated
-# list of name:password pairs. Users that already exist are left alone.
+# list of name:password pairs. Users that already exist keep their password and
+# get admin rights back.
+#
+# The policy body must carry both provider ids. Without them Jellyfin answers
+# 400 and the account stays a normal user, so the reply code is checked.
+ADMIN_POLICY='{"AuthenticationProviderId":"Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider","PasswordResetProviderId":"Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider","IsAdministrator":true,"IsDisabled":false,"IsHidden":false,"EnableAllFolders":true,"EnabledFolders":[],"EnableRemoteAccess":true,"EnableContentDeletion":true,"EnableContentDownloading":true,"EnableLiveTvAccess":true,"EnableLiveTvManagement":true,"EnableMediaPlayback":true,"EnableAudioPlaybackTranscoding":true,"EnableVideoPlaybackTranscoding":true,"EnablePlaybackRemuxing":true,"EnableSyncTranscoding":true,"EnableMediaConversion":true,"EnableAllDevices":true,"EnableAllChannels":true}'
+
 ensure_users() {
-  local token auth existing pair name pass id
+  local token auth users_json pair name pass id code
   [ -z "${JF_USERS:-}" ] && return 0
   token=$(jf_token)
   [ -z "$token" ] && return 1
   auth="Authorization: MediaBrowser Token=\"$token\""
-  existing=$(curl -sS -m 20 "$JF_URL/Users" -H "$auth" 2>/dev/null | grep -o '"Name":"[^"]*"' | sed 's/.*:"//; s/"$//')
+  users_json=$(curl -sS -m 20 "$JF_URL/Users" -H "$auth" 2>/dev/null)
   for pair in $(printf '%s' "$JF_USERS" | tr ',' ' '); do
     name="${pair%%:*}"
     pass="${pair#*:}"
-    if printf '%s\n' "$existing" | grep -qx "$name"; then
-      continue
-    fi
-    id=$(curl -sS -m 20 -X POST "$JF_URL/Users/New" -H "$auth" -H 'Content-Type: application/json' \
-      -d "{\"Name\":\"$name\",\"Password\":\"$pass\"}" 2>/dev/null | sed -n 's/.*"Id":"\([^"]*\)".*/\1/p')
+    # Each user object is one line after tr, and holds both Name and Id.
+    id=$(printf '%s' "$users_json" | tr '{' '\n' | grep -F "\"Name\":\"$name\"," |
+      sed -n 's/.*"Id":"\([^"]*\)".*/\1/p' | head -n 1)
     if [ -z "$id" ]; then
-      log "jellyfin: could not create user $name"
-      continue
+      id=$(curl -sS -m 20 -X POST "$JF_URL/Users/New" -H "$auth" -H 'Content-Type: application/json' \
+        -d "{\"Name\":\"$name\",\"Password\":\"$pass\"}" 2>/dev/null |
+        sed -n 's/.*"Id":"\([^"]*\)".*/\1/p')
+      if [ -z "$id" ]; then
+        log "jellyfin: could not create user $name"
+        continue
+      fi
+      log "jellyfin: user $name created"
     fi
-    curl -sS -m 20 -X POST "$JF_URL/Users/$id/Policy" -H "$auth" -H 'Content-Type: application/json' \
-      -d '{"IsAdministrator":true,"IsHidden":false,"EnableAllFolders":true,"EnabledFolders":[]}' -o /dev/null
-    log "jellyfin: user $name created as admin"
+    code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Users/$id/Policy" \
+      -H "$auth" -H 'Content-Type: application/json' -d "$ADMIN_POLICY")
+    case "$code" in
+      200|204) log "jellyfin: user $name is admin" ;;
+      *)       log "jellyfin: admin rights for $name failed (HTTP $code)" ;;
+    esac
   done
   return 0
 }
