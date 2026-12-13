@@ -124,7 +124,7 @@ prepare_library() {
 ADMIN_POLICY='{"AuthenticationProviderId":"Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider","PasswordResetProviderId":"Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider","IsAdministrator":true,"IsDisabled":false,"IsHidden":false,"EnableAllFolders":true,"EnabledFolders":[],"EnableRemoteAccess":true,"EnableContentDeletion":true,"EnableContentDownloading":true,"EnableLiveTvAccess":true,"EnableLiveTvManagement":true,"EnableMediaPlayback":true,"EnableAudioPlaybackTranscoding":true,"EnableVideoPlaybackTranscoding":true,"EnablePlaybackRemuxing":true,"EnableSyncTranscoding":true,"EnableMediaConversion":true,"EnableAllDevices":true,"EnableAllChannels":true}'
 
 ensure_users() {
-  local token auth users_json pair name pass id code
+  local token auth users_json pair name pass id code state missing=0
   [ -z "${JF_USERS:-}" ] && return 0
   token=$(jf_token)
   [ -z "$token" ] && return 1
@@ -148,12 +148,17 @@ ensure_users() {
     fi
     code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Users/$id/Policy" \
       -H "$auth" -H 'Content-Type: application/json' -d "$ADMIN_POLICY")
-    case "$code" in
-      200|204) log "jellyfin: user $name is admin" ;;
-      *)       log "jellyfin: admin rights for $name failed (HTTP $code)" ;;
-    esac
+    # Read the account back, so a failed call is not reported as success. The
+    # caller stops retrying after the first success, so this keeps it honest.
+    state=$(curl -sS -m 20 "$JF_URL/Users/$id" -H "$auth" 2>/dev/null)
+    if printf '%s' "$state" | grep -q '"IsAdministrator":true'; then
+      log "jellyfin: user $name is admin"
+    else
+      log "jellyfin: admin rights for $name failed (HTTP $code), will retry"
+      missing=1
+    fi
   done
-  return 0
+  return "$missing"
 }
 
 # One full mirror pass. Files that did not change are not downloaded again.
