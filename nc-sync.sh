@@ -27,6 +27,7 @@ JF_ADMIN_USER="${JF_ADMIN_USER:-yellowworld}"
 JF_ADMIN_PASS="${JF_ADMIN_PASS:-}"
 LOG=/tmp/nc-sync.log
 CLIENT='MediaBrowser Client="freebuff-boot", Device="boot", DeviceId="boot-01", Version="1.0.0"'
+READY=/tmp/jf-ready
 
 # WebDAV answers with paths, not full URLs, so split the base URL once.
 ORIGIN=$(printf '%s' "$BASE" | sed -n 's#^\(https\?://[^/]*\).*#\1#p')
@@ -45,13 +46,13 @@ jf_token() {
     sed -n 's/.*"AccessToken":"\([^"]*\)".*/\1/p'
 }
 
-# Waits for Jellyfin, finishes a fresh setup, and adds the Movies library.
-ensure_jellyfin() {
-  local info token auth folders
-  for i in $(seq 1 60); do
+# Runs the startup wizard on a fresh server. Cheap when the server is ready.
+wait_for_jellyfin() {
+  local info
+  while true; do
     info=$(curl -sS -m 10 "$JF_URL/System/Info/Public" 2>/dev/null) || { sleep 5; continue; }
     case "$info" in
-      *'"StartupWizardCompleted":true'*) break ;;
+      *'"StartupWizardCompleted":true'*) return 0 ;;
       *'"StartupWizardCompleted":false'*)
         log "jellyfin: fresh server, running the startup wizard"
         curl -sS -m 15 -X POST "$JF_URL/Startup/Configuration" -H 'Content-Type: application/json' \
@@ -60,24 +61,31 @@ ensure_jellyfin() {
         curl -sS -m 15 -X POST "$JF_URL/Startup/User" -H 'Content-Type: application/json' \
           -d "{\"Name\":\"$JF_ADMIN_USER\",\"Password\":\"$JF_ADMIN_PASS\"}" -o /dev/null
         curl -sS -m 15 -X POST "$JF_URL/Startup/Complete" -o /dev/null
-        break
+        return 0
         ;;
     esac
     sleep 5
   done
+}
 
+# Names the server and adds the Movies library. Runs once per container.
+prepare_library() {
+  local token auth folders
   token=$(jf_token)
   if [ -z "$token" ]; then
-    log "jellyfin: sign-in failed, will retry on the next pass"
+    log "jellyfin: sign-in failed, will retry"
     return 1
   fi
   auth="Authorization: MediaBrowser Token=\"$token\""
+
   curl -sS -m 20 "$JF_URL/System/Configuration" -H "$auth" -o /tmp/jf-config.json 2>/dev/null
-  if [ -s /tmp/jf-config.json ]; then
+  if [ -s /tmp/jf-config.json ] && ! grep -q '"ServerName":"YWFin"' /tmp/jf-config.json; then
     sed -i 's/"ServerName":"[^"]*"/"ServerName":"YWFin"/' /tmp/jf-config.json
     curl -sS -m 20 -X POST "$JF_URL/System/Configuration" -H "$auth" \
       -H 'Content-Type: application/json' --data-binary @/tmp/jf-config.json -o /dev/null
+    log "jellyfin: server name set"
   fi
+
   folders=$(curl -sS -m 20 "$JF_URL/Library/VirtualFolders" -H "$auth" 2>/dev/null)
   case "$folders" in
     *'"Name":"Movies"'*) ;;
@@ -87,12 +95,14 @@ ensure_jellyfin() {
         -H "$auth" -H 'Content-Type: application/json' -d '{}' -o /dev/null
       ;;
   esac
+  touch "$READY"
   return 0
 }
 
 # One full mirror pass. Files that did not change are not downloaded again.
+# Prints the number of changed files as the return code (0..255).
 sync_once() {
-  local queue=("$BASE_PATH") path xml resp href rel out copied=0 failed=0
+  local queue=("$BASE_PATH") path xml resp href rel out changed=0 failed=0 code
   mkdir -p "$DEST"
   while [ ${#queue[@]} -gt 0 ]; do
     path="${queue[0]}"
@@ -116,30 +126,30 @@ sync_once() {
         queue+=("$href")
       else
         mkdir -p "$(dirname "$out")"
-        if curl -sS -m 1800 -u "$USER:$PASS" -z "$out" -o "$out" "$ORIGIN$href" 2>>"$LOG"; then
-          copied=$((copied + 1))
-        else
-          log "download failed: $rel"
-          failed=$((failed + 1))
-        fi
+        # 200 means a new or newer file, 304 means it is already up to date.
+        code=$(curl -sS -m 1800 -u "$USER:$PASS" -z "$out" -o "$out" -w '%{http_code}' "$ORIGIN$href" 2>>"$LOG")
+        case "$code" in
+          200|201|204) changed=$((changed + 1)) ;;
+          000|"") log "download failed: $rel"; failed=$((failed + 1)) ;;
+        esac
       fi
     done < <(printf '%s' "$xml" | sed 's#</d:response>#\n#g')
   done
-  log "mirror done: $copied files checked, $failed errors, $(du -sh "$DEST" 2>/dev/null | cut -f1) in $DEST"
-  return "$copied"
+  log "mirror done: $changed changed, $failed errors, $(du -sh "$DEST" 2>/dev/null | cut -f1) in $DEST"
+  return "$changed"
 }
 
 log "sync start: $BASE -> $DEST"
-ensure_jellyfin
+wait_for_jellyfin
 while true; do
   sync_once
   if [ $? -gt 0 ]; then
     token=$(jf_token)
     if [ -n "$token" ]; then
-      curl -sS -m 30 -X POST "$JF_URL/Library/Refresh" -H "Authorization: MediaBrowser Token=\"$token\"" -o /dev/null \
-        && log "library scan requested"
+      curl -sS -m 30 -X POST "$JF_URL/Library/Refresh" \
+        -H "Authorization: MediaBrowser Token=\"$token\"" -o /dev/null && log "library scan requested"
     fi
   fi
-  ensure_jellyfin >/dev/null 2>&1
+  [ -f "$READY" ] || prepare_library
   sleep "$SLEEP_FOR"
 done
