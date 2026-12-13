@@ -4,8 +4,8 @@
 # container: it mirrors the folder, then repeats the mirror every 5 minutes.
 #
 # It also repairs a fresh Jellyfin after a restart (free Render services lose
-# their files): it completes the startup wizard, signs in, and adds the Movies
-# library when the library is missing.
+# their files): it completes the startup wizard, signs in, adds the Movies
+# library, and recreates the extra admins.
 #
 # Environment:
 #   NC_MOVIES_URL  WebDAV URL of the Nextcloud folder (ends with /)
@@ -13,6 +13,7 @@
 #   NC_PASS        Nextcloud password
 #   JF_ADMIN_USER  Jellyfin admin name (default yellowworld)
 #   JF_ADMIN_PASS  Jellyfin admin password
+#   JF_USERS       extra admins, comma separated name:password pairs
 #   DEST           target folder inside the container (default /media/movies)
 #   SYNC_SECONDS   time between two mirrors (default 300)
 set -u
@@ -114,6 +115,34 @@ prepare_library() {
   return 0
 }
 
+# Recreates the extra admins after a restart. JF_USERS is a comma-separated
+# list of name:password pairs. Users that already exist are left alone.
+ensure_users() {
+  local token auth existing pair name pass id
+  [ -z "${JF_USERS:-}" ] && return 0
+  token=$(jf_token)
+  [ -z "$token" ] && return 1
+  auth="Authorization: MediaBrowser Token=\"$token\""
+  existing=$(curl -sS -m 20 "$JF_URL/Users" -H "$auth" 2>/dev/null | grep -o '"Name":"[^"]*"' | sed 's/.*:"//; s/"$//')
+  for pair in $(printf '%s' "$JF_USERS" | tr ',' ' '); do
+    name="${pair%%:*}"
+    pass="${pair#*:}"
+    if printf '%s\n' "$existing" | grep -qx "$name"; then
+      continue
+    fi
+    id=$(curl -sS -m 20 -X POST "$JF_URL/Users/New" -H "$auth" -H 'Content-Type: application/json' \
+      -d "{\"Name\":\"$name\",\"Password\":\"$pass\"}" 2>/dev/null | sed -n 's/.*"Id":"\([^"]*\)".*/\1/p')
+    if [ -z "$id" ]; then
+      log "jellyfin: could not create user $name"
+      continue
+    fi
+    curl -sS -m 20 -X POST "$JF_URL/Users/$id/Policy" -H "$auth" -H 'Content-Type: application/json' \
+      -d '{"IsAdministrator":true,"IsHidden":false,"EnableAllFolders":true,"EnabledFolders":[]}' -o /dev/null
+    log "jellyfin: user $name created as admin"
+  done
+  return 0
+}
+
 # One full mirror pass. Files that did not change are not downloaded again.
 # Prints the number of changed files as the return code (0..255).
 sync_once() {
@@ -166,5 +195,6 @@ while true; do
     fi
   fi
   [ -f "$READY" ] || prepare_library
+  [ -f /tmp/users-ready ] || { ensure_users && touch /tmp/users-ready; }
   sleep "$SLEEP_FOR"
 done
