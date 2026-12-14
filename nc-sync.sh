@@ -121,7 +121,7 @@ prepare_library() {
 
 # Recreates the extra admins after a restart. JF_USERS is a comma-separated
 # list of name:password pairs. Users that already exist keep their password and
-# get admin rights back.
+# get admin rights back. An account that is already an admin is not touched.
 #
 # The policy body must carry both provider ids. Without them Jellyfin answers
 # 400 and the account stays a normal user, so the reply code is checked.
@@ -139,7 +139,7 @@ ensure_users() {
     name="${pair%%:*}"
     pass="${pair#*:}"
     # Each user object is one line after tr, and holds both Name and Id.
-    id=$(printf '%s' "$users_json" | tr '{' '\n' | grep -F "\"Name\":\"$name\"," |
+    id=$(printf '%s' "$users_json" | tr '{' '\n' | grep -F "\"Name\":\"$name\"" |
       sed -n 's/.*"Id":"\([^"]*\)".*/\1/p' | head -n 1)
     if [ -z "$id" ]; then
       id=$(curl -sS -m 20 -X POST "$JF_URL/Users/New" -H "$auth" -H 'Content-Type: application/json' \
@@ -151,6 +151,12 @@ ensure_users() {
         continue
       fi
       log "jellyfin: user $name created"
+    else
+      # Leave a healthy account alone, including its other permissions.
+      state=$(curl -sS -m 20 "$JF_URL/Users/$id" -H "$auth" 2>/dev/null)
+      if printf '%s' "$state" | grep -q '"IsAdministrator":true'; then
+        continue
+      fi
     fi
     code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Users/$id/Policy" \
       -H "$auth" -H 'Content-Type: application/json' -d "$ADMIN_POLICY")
@@ -159,6 +165,8 @@ ensure_users() {
     if ! printf '%s' "$state" | grep -q '"IsAdministrator":true'; then
       log "jellyfin: admin rights for $name failed (HTTP $code), will retry"
       missing=1
+    else
+      log "jellyfin: user $name is admin"
     fi
   done
   # One line when the accounts get healthy, then silent while they stay so.
@@ -172,7 +180,9 @@ ensure_users() {
 }
 
 # One full mirror pass. Files that did not change are not downloaded again.
-# Prints the number of changed files as the return code (0..255).
+# Sets SYNC_CHANGED to the number of changed files, so a full 256 does not wrap
+# to a fake success.
+SYNC_CHANGED=0
 sync_once() {
   local queue=("$BASE_PATH") path xml resp href rel out changed=0 failed=0 code
   mkdir -p "$DEST"
@@ -208,21 +218,21 @@ sync_once() {
     done < <(printf '%s' "$xml" | sed 's#</d:response>#\n#g')
   done
   log "mirror done: $changed changed, $failed errors, $(du -sh "$DEST" 2>/dev/null | cut -f1) in $DEST"
-  return "$changed"
+  SYNC_CHANGED=$changed
+  return 0
 }
 
 log "sync start: $BASE -> $DEST"
 # Jellyfin rejects a library path that does not exist yet.
 mkdir -p "$DEST"
-wait_for_jellyfin
 while true; do
   # Repair the server first. A slow or failed media mirror must not stop the
   # library and the admins from coming back after a Jellyfin restart.
+  wait_for_jellyfin
   prepare_library
   ensure_users
   sync_once
-  code=$?
-  if [ "$code" -gt 0 ]; then
+  if [ "$SYNC_CHANGED" -gt 0 ]; then
     token=$(jf_token)
     if [ -n "$token" ]; then
       curl -sS -m 30 -X POST "$JF_URL/Library/Refresh" \
