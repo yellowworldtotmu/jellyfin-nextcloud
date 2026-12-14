@@ -28,7 +28,6 @@ JF_ADMIN_USER="${JF_ADMIN_USER:-yellowworld}"
 JF_ADMIN_PASS="${JF_ADMIN_PASS:-}"
 LOG=/tmp/nc-sync.log
 CLIENT='MediaBrowser Client="freebuff-boot", Device="boot", DeviceId="boot-01", Version="1.0.0"'
-READY=/tmp/jf-ready
 
 # WebDAV answers with paths, not full URLs, so split the base URL once.
 ORIGIN=$(printf '%s' "$BASE" | sed -n 's#^\(https\?://[^/]*\).*#\1#p')
@@ -84,9 +83,10 @@ wait_for_jellyfin() {
   done
 }
 
-# Names the server and adds the Movies library. Runs once per container.
+# Names the server and adds the Movies library. Runs on every pass, because a
+# Jellyfin restart can drop the library while the server keeps its name.
 prepare_library() {
-  local token auth folders
+  local token auth folders code
   token=$(jf_token)
   if [ -z "$token" ]; then
     log "jellyfin: sign-in failed, will retry"
@@ -107,11 +107,15 @@ prepare_library() {
     *'"Name":"Movies"'*) ;;
     *)
       log "jellyfin: adding the Movies library"
-      curl -sS -m 60 -X POST "$JF_URL/Library/VirtualFolders?name=Movies&collectionType=movies&paths=$DEST&refreshLibrary=true" \
-        -H "$auth" -H 'Content-Type: application/json' -d '{}' -o /dev/null
+      code=$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Library/VirtualFolders?name=Movies&collectionType=movies&paths=$DEST&refreshLibrary=true" \
+        -H "$auth" -H 'Content-Type: application/json' -d '{}')
+      folders=$(curl -sS -m 20 "$JF_URL/Library/VirtualFolders" -H "$auth" 2>/dev/null)
+      case "$folders" in
+        *'"Name":"Movies"'*) log "jellyfin: Movies library ready" ;;
+        *) log "jellyfin: Movies library failed (HTTP $code), will retry" ;;
+      esac
       ;;
   esac
-  touch "$READY"
   return 0
 }
 
@@ -123,6 +127,7 @@ prepare_library() {
 # 400 and the account stays a normal user, so the reply code is checked.
 ADMIN_POLICY='{"AuthenticationProviderId":"Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider","PasswordResetProviderId":"Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider","IsAdministrator":true,"IsDisabled":false,"IsHidden":false,"EnableAllFolders":true,"EnabledFolders":[],"EnableRemoteAccess":true,"EnableContentDeletion":true,"EnableContentDownloading":true,"EnableLiveTvAccess":true,"EnableLiveTvManagement":true,"EnableMediaPlayback":true,"EnableAudioPlaybackTranscoding":true,"EnableVideoPlaybackTranscoding":true,"EnablePlaybackRemuxing":true,"EnableSyncTranscoding":true,"EnableMediaConversion":true,"EnableAllDevices":true,"EnableAllChannels":true}'
 
+USERS_BAD=1
 ensure_users() {
   local token auth users_json pair name pass id code state missing=0
   [ -z "${JF_USERS:-}" ] && return 0
@@ -142,22 +147,27 @@ ensure_users() {
         sed -n 's/.*"Id":"\([^"]*\)".*/\1/p')
       if [ -z "$id" ]; then
         log "jellyfin: could not create user $name"
+        missing=1
         continue
       fi
       log "jellyfin: user $name created"
     fi
     code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X POST "$JF_URL/Users/$id/Policy" \
       -H "$auth" -H 'Content-Type: application/json' -d "$ADMIN_POLICY")
-    # Read the account back, so a failed call is not reported as success. The
-    # caller stops retrying after the first success, so this keeps it honest.
+    # Read the account back, so a failed call is not reported as success.
     state=$(curl -sS -m 20 "$JF_URL/Users/$id" -H "$auth" 2>/dev/null)
-    if printf '%s' "$state" | grep -q '"IsAdministrator":true'; then
-      log "jellyfin: user $name is admin"
-    else
+    if ! printf '%s' "$state" | grep -q '"IsAdministrator":true'; then
       log "jellyfin: admin rights for $name failed (HTTP $code), will retry"
       missing=1
     fi
   done
+  # One line when the accounts get healthy, then silent while they stay so.
+  if [ "$missing" -eq 0 ] && [ "$USERS_BAD" -eq 1 ]; then
+    log "jellyfin: extra admins ok"
+    USERS_BAD=0
+  elif [ "$missing" -ne 0 ]; then
+    USERS_BAD=1
+  fi
   return "$missing"
 }
 
@@ -204,15 +214,18 @@ sync_once() {
 log "sync start: $BASE -> $DEST"
 wait_for_jellyfin
 while true; do
+  # Repair the server first. A slow or failed media mirror must not stop the
+  # library and the admins from coming back after a Jellyfin restart.
+  prepare_library
+  ensure_users
   sync_once
-  if [ $? -gt 0 ]; then
+  code=$?
+  if [ "$code" -gt 0 ]; then
     token=$(jf_token)
     if [ -n "$token" ]; then
       curl -sS -m 30 -X POST "$JF_URL/Library/Refresh" \
         -H "Authorization: MediaBrowser Token=\"$token\"" -o /dev/null && log "library scan requested"
     fi
   fi
-  [ -f "$READY" ] || prepare_library
-  [ -f /tmp/users-ready ] || { ensure_users && touch /tmp/users-ready; }
   sleep "$SLEEP_FOR"
 done
