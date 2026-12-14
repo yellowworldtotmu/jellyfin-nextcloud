@@ -212,6 +212,8 @@ sync_once() {
 }
 
 log "sync start: $BASE -> $DEST"
+# Jellyfin rejects a library path that does not exist yet.
+mkdir -p "$DEST"
 wait_for_jellyfin
 while true; do
   # Repair the server first. A slow or failed media mirror must not stop the
